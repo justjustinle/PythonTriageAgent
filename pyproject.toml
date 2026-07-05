@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "triage-agent"
+version = "0.1.0"
+description = "Support-ticket triage agent prototypes: router/classifier, ReAct, plan-and-execute, and reflection architectures with an evaluation harness."
+requires-python = ">=3.10"
+dependencies = [
+    "anthropic>=0.90.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
