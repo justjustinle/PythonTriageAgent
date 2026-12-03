@@ -3,9 +3,13 @@
 Working prototypes of a **platform enablement chatbot** (the assistant that
 answers engineers' questions about an internal developer platform: deploys,
 CI, databases, secrets, quotas, prod access) built on the Anthropic Messages
-API. It implements six architectures side by side, plus an evaluation harness
-that shows which ones answer which kinds of questions better or worse, and
-what each one costs.
+API. It implements seven architectures side by side, plus an evaluation
+harness that shows which ones answer which kinds of questions better or worse,
+and what each one costs.
+
+**Interview write-up:** [`docs/architecture-comparison.md`](docs/architecture-comparison.md)
+covers the pitch, method, results so far, findings, a production design,
+limitations, and likely interview questions.
 
 The platform is simulated: docs, a service catalog, platform status, team
 quotas, and CI runs live in an in-memory `PlatformStore`, so every
@@ -20,12 +24,12 @@ src/platform_assistant/
 ├── models.py           # Question (with chat history), ChatAnswer, Intent, AgentResult
 ├── knowledge.py        # Docs + live platform state, TF-IDF retriever, tool schemas & executor,
 │                       #   the shared answer schema
-├── baselines.py        # 1. closed-book   2. RAG
+├── baselines.py        # 1. closed-book   2. long-context   3. RAG
 ├── agents/
-│   ├── react.py        # 3. ReAct tool-use loop, finishes via submit_answer
-│   ├── plan_execute.py # 4. plan -> execute -> synthesize (fixed 2 LLM calls)
-│   ├── reflection.py   # 5. critic pass over any inner architecture
-│   └── cascade.py      # 6. cheap path first, escalate to an agent on low confidence
+│   ├── react.py        # 4. ReAct tool-use loop, finishes via submit_answer
+│   ├── plan_execute.py # 5. plan -> execute -> synthesize (fixed 2 LLM calls)
+│   ├── reflection.py   # 6. critic pass over any inner architecture
+│   └── cascade.py      # 7. cheap path first, escalate on low confidence or hedged answers
 └── evaluation/
     ├── dataset.py      # Labeled questions, tagged by what they require
     ├── graders.py      # Deterministic fact/citation grader + optional LLM judge
@@ -51,16 +55,17 @@ Every architecture returns the same structured `ChatAnswer`: `answer`,
 `intent` (`how_to`, `troubleshooting`, `access_request`, `capacity`,
 `incident`, `out_of_scope`), `sources` (doc ids), `escalate`, `confidence`.
 
-## The six architectures
+## The seven architectures
 
 | # | Architecture | LLM calls | Can reach | Expected strength | Expected weakness |
 |---|---|---|---|---|---|
 | 1 | **Closed-book** (`ClosedBookAssistant`) | 1 | Nothing internal | Floor for cost/latency | Invents plausible CLI commands; the hallucination baseline |
-| 2 | **RAG** (`RAGAssistant`) | 1 | Docs (top-k) | Most how-to/policy questions, cheaply | Can't see live state; one-shot retrieval |
-| 3 | **ReAct** (`ReActAgent`) | 2–8 | Docs + live state, chained | Troubleshooting, multi-hop, "is it me or the platform?" | Variable cost and latency; needs loop guardrails |
-| 4 | **Plan-and-execute** (`PlanAndExecuteAgent`) | 2 | Docs + live state, planned upfront | Predictable cost with tool access | Can't chase what a tool returns (the multi-hop gap) |
-| 5 | **Reflection** (`ReflectionAgent(inner=…)`) | inner + 1 | Whatever the inner one gathered | Removes invented commands/doc ids, catches false premises | +1 call per question, often redundant on easy ones |
-| 6 | **Cascade** (`CascadeAssistant(primary, fallback)`) | 1, or 1 + fallback | RAG first, ReAct when confidence is low | Agent-level quality on hard questions at RAG cost on easy ones | Only as good as the cheap path's confidence calibration |
+| 2 | **Long-context** (`LongContextAssistant`) | 1 | All docs | No retrieval misses; what Claude Projects does while knowledge fits; cache-friendly | Cost grows with doc count; no live state |
+| 3 | **RAG** (`RAGAssistant`) | 1 | Docs (top-k) | Most how-to/policy questions, cheaply | Can't see live state; one-shot retrieval |
+| 4 | **ReAct** (`ReActAgent`) | 2–8 | Docs + live state, chained | Troubleshooting, multi-hop, "is it me or the platform?" | Variable cost and latency; needs loop guardrails |
+| 5 | **Plan-and-execute** (`PlanAndExecuteAgent`) | 2 | Docs + live state, planned upfront | Predictable cost with tool access | Can't chase what a tool returns (the multi-hop gap) |
+| 6 | **Reflection** (`ReflectionAgent(inner=…)`) | inner + 1 | Whatever the inner one gathered | Removes invented commands/doc ids, catches false premises | +1 call per question, often redundant on easy ones |
+| 7 | **Cascade** (`CascadeAssistant(primary, fallback)`) | 1, or 1 + fallback | RAG first, ReAct when doubtful | Agent-level quality on hard questions at RAG cost on easy ones | Needs a reliable escalation trigger: self-reported confidence proved uncalibrated, so it also checks the answer for hedges (unresolved `<team>` placeholders, "check platform status") |
 
 Multi-turn chat is supported: `Question.history` carries earlier turns, and
 RAG folds earlier user turns into its retrieval query, so a follow-up like
@@ -77,8 +82,9 @@ Free-text answers are graded deterministically in `evaluation/graders.py`:
 - **Citations**: recall of the expected doc ids, plus a count of **invented**
   doc ids (ids that don't exist, which is a direct hallucination signal).
 - **Intent** and **escalation** accuracy.
-- Cost: LLM calls, tool calls, tokens, latency, failures (crashes, refusals,
-  never answering).
+- Cost: LLM calls, tool calls, tokens, **$/question** and **$/correct answer**
+  (list prices), **p50/p95 latency**, and failures (crashes, refusals, never
+  answering).
 
 The optional `LLMJudge` scores each answer 1–5 against a reference answer,
 for things string matching can't see. Treat it as a secondary signal.
@@ -90,6 +96,7 @@ the main output for choosing an architecture:
 |---|---|---|
 | `docs` | Answerable from docs alone | "How do I deploy to staging?" |
 | `live` | Needs live platform state | "Run 88123 failed, what's wrong?" / "CI queued 45 min — is it me?" |
+| `dependent` | A tool's argument comes from an earlier tool's result | "Is notif-service close to its CPU quota?" (service → team → quota) |
 | `multi_hop` | Needs chained lookups | "Where do I store a key for notif-service?" (→ team `growth`) |
 | `premise` | False premise to correct | "How do I upgrade payments-api to Java 21?" (unsupported) |
 | `follow_up` | Only makes sense with history | "And for production?" |
@@ -120,12 +127,19 @@ python examples/run_eval.py --effort low --judge
 ```
 
 ```bash
-python examples/run_eval.py --only rag react cascade-rag->react
+python examples/run_eval.py --only rag react cascade --show-answers
 ```
 
-The script prints three markdown tables: the overall trade-off table, answer
-accuracy per question tag, and a per-question pass/miss grid showing which
-facts each architecture missed.
+Measure run-to-run variance and keep every answer for later analysis:
+
+```bash
+python examples/run_eval.py --repeats 3 --out results.json
+```
+
+The script prints the overall trade-off table, answer accuracy per question
+tag, and a per-question pass/miss grid showing which facts each architecture
+missed. With `--repeats`, it also prints mean and min-max accuracy across
+runs. `--show-answers` prints the full text of every missed answer.
 
 ### Adapting it to your platform
 

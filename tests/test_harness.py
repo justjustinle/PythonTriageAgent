@@ -82,3 +82,31 @@ def test_renderers():
 
     matrix = render_question_matrix(rows)
     assert "| Q-2 | pass | miss: inc-512 |" in matrix
+
+
+def test_cost_latency_and_json_export():
+    import json as _json
+
+    from platform_assistant.evaluation import summarize_repeats, to_json
+
+    rows = evaluate({"grounded": _grounded}, DATASET, KNOWN, model="claude-opus-5-5")
+    (row,) = rows
+    # 200 in @ $4/M + 40 out @ $20/M = 0.0016 total over 2 questions
+    assert abs(row.cost_usd - 0.0016) < 1e-9
+    assert abs(row.cost_per_question_usd - 0.0008) < 1e-9
+    assert abs(row.cost_per_correct_answer_usd - 0.0008) < 1e-9
+    assert row.p95_latency_s >= row.p50_latency_s >= 0
+    assert "$/question" in render_markdown(rows)
+
+    data = _json.loads(to_json([rows], {"model": "claude-opus-5-5"}))
+    assert data["runs"][0][0]["summary"]["answer_accuracy"] == 1.0
+    assert data["runs"][0][0]["questions"][0]["answer"].startswith("Run plat deploy")
+
+    summary = summarize_repeats([rows, rows])
+    assert "| grounded | 100% (100%-100%) |" in summary
+
+
+def test_unknown_model_has_no_cost():
+    (row,) = evaluate({"grounded": _grounded}, DATASET, KNOWN, model="some-other-model")
+    assert row.cost_usd is None
+    assert "$/question" not in render_markdown([row])

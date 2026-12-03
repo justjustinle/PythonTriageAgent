@@ -32,6 +32,8 @@ def _normalize(text: str) -> str:
 class Grade:
     question_id: str
     answer: str = ""
+    latency_s: float = 0.0
+    route: list[str] = field(default_factory=list)
     facts_hit: int = 0
     facts_total: int = 0
     missing_facts: list[str] = field(default_factory=list)

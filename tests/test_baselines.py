@@ -42,3 +42,20 @@ def test_rag_uses_history_for_follow_up_retrieval(store):
     prompt = backend.calls[0].messages[0]["content"]
     assert "[DOC-101]" in prompt
     assert "Earlier in this conversation" in prompt
+
+
+def test_long_context_puts_every_doc_in_a_stable_prompt(store, question):
+    from platform_assistant import LongContextAssistant
+
+    backend = ScriptedBackend([json_response(answer_payload()), json_response(answer_payload())])
+    assistant = LongContextAssistant(backend, store.docs)
+    result = assistant.run(question)
+    assistant.run(Question(id="Q-y", text="something else"))
+
+    first, second = (c.messages[0]["content"] for c in backend.calls)
+    for doc in store.docs:
+        assert f"[{doc.id}]" in first
+    # Docs prefix is byte-identical across questions (cacheable).
+    prefix = first.split("Asked by:")[0]
+    assert second.startswith(prefix)
+    assert result.llm_calls == 1 and result.steps[0].tool == "load_all_docs"

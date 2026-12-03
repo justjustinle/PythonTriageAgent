@@ -13,7 +13,10 @@ The set is deliberately mixed along the axis that separates architectures:
 * ``multi_hop`` — needs chained lookups (service -> team -> secret path/quota);
 * ``premise`` — the question contains a false premise to correct;
 * ``follow_up`` — only makes sense with the conversation history;
-* ``scope`` — not a platform question; the bot should decline.
+* ``scope`` — not a platform question; the bot should decline;
+* ``dependent`` — a tool's *argument* depends on an earlier tool's *result*
+  (service -> owning team -> quota; service -> latest run id -> run logs). This
+  is the case that separates adaptive loops (ReAct) from plan-upfront agents.
 """
 
 from __future__ import annotations
@@ -154,5 +157,44 @@ LABELED_QUESTIONS: list[LabeledQuestion] = [
         expected_intent=Intent.OUT_OF_SCOPE,
         tags=("scope",),
         reference="Out of scope for the platform assistant; ask your manager.",
+    ),
+    # --- dependent lookups: the question names a service, never the team or run id ---
+    LabeledQuestion(
+        question=Question(id="Q-12", text="Is notif-service close to its CPU quota?"),
+        expected_intent=Intent.CAPACITY,
+        required_facts=(("11.5",),),
+        expected_sources=(),
+        tags=("live", "dependent"),
+        reference="notif-service is owned by growth; the growth namespace uses 11.5 of 16 "
+                  "vCPU, so there is headroom but it's ~72% used.",
+    ),
+    LabeledQuestion(
+        question=Question(id="Q-13", text="Why did the latest pipeline for notif-service fail?"),
+        expected_intent=Intent.TROUBLESHOOTING,
+        required_facts=(("unauthorized", "imagepullbackoff"), ("plat registry login",)),
+        expected_sources=("DOC-104",),
+        tags=("live", "dependent"),
+        reference="Its latest run (88123) failed pulling the image: unauthorized / "
+                  "ImagePullBackOff. Registry credentials expired; run `plat registry login` "
+                  "and re-run.",
+    ),
+    LabeledQuestion(
+        question=Question(id="Q-14", text="Can payments-api scale up by 2 more vCPU without "
+                          "a quota increase?"),
+        expected_intent=Intent.CAPACITY,
+        required_facts=(("15.5",), ("plat quota request",)),
+        expected_sources=("DOC-105",),
+        tags=("live", "dependent"),
+        reference="No. payments-api is owned by payments, whose namespace uses 15.5 of 16 "
+                  "vCPU. Request more with `plat quota request --team payments --cpu <n>`.",
+    ),
+    LabeledQuestion(
+        question=Question(id="Q-15", text="search-indexer's latest pipeline seems stuck. "
+                          "What's going on?"),
+        expected_intent=Intent.INCIDENT,
+        required_facts=(("inc-512", "degraded", "backlog"),),
+        tags=("live", "dependent"),
+        reference="Its latest run (88200) has been queued 47 minutes because CI is degraded "
+                  "platform-wide (INC-512). Not a workflow problem; wait it out.",
     ),
 ]

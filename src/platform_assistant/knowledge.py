@@ -88,8 +88,9 @@ TOOL_DEFINITIONS: list[dict] = [
         "name": "lookup_service",
         "description": (
             "Look up a service in the service catalog: owning team, tier, runtime, "
-            "namespace. Call this when the answer depends on which team owns a "
-            "service or how it runs (secret paths, quotas, runtime upgrades)."
+            "namespace, and latest pipeline run id. Call this when the answer "
+            "depends on which team owns a service, how it runs, or its latest CI "
+            "run (secret paths, quotas, runtime upgrades, pipeline failures)."
         ),
         "input_schema": {
             "type": "object",
@@ -257,11 +258,11 @@ class PlatformStore:
             docs=list(SAMPLE_DOCS),
             services={
                 "payments-api": {"team": "payments", "tier": 1, "runtime": "java17",
-                                 "namespace": "payments"},
+                                 "namespace": "payments", "last_pipeline_run": "88090"},
                 "search-indexer": {"team": "discovery", "tier": 2, "runtime": "go1.22",
-                                   "namespace": "discovery"},
+                                   "namespace": "discovery", "last_pipeline_run": "88200"},
                 "notif-service": {"team": "growth", "tier": 2, "runtime": "python3.12",
-                                  "namespace": "growth"},
+                                  "namespace": "growth", "last_pipeline_run": "88123"},
             },
             platform_status={
                 "ci": {"status": "degraded", "incident": "INC-512",
@@ -276,7 +277,7 @@ class PlatformStore:
                              "memory_used_gi": 41},
                 "discovery": {"cpu_limit": 16, "cpu_used": 6, "memory_limit_gi": 64,
                               "memory_used_gi": 20},
-                "growth": {"cpu_limit": 16, "cpu_used": 9, "memory_limit_gi": 64,
+                "growth": {"cpu_limit": 16, "cpu_used": 11.5, "memory_limit_gi": 64,
                            "memory_used_gi": 30},
             },
             pipeline_runs={
@@ -284,6 +285,8 @@ class PlatformStore:
                           "log_excerpt": "Failed to pull image "
                           "registry.internal/growth/notif-service: unauthorized "
                           "(ImagePullBackOff)"},
+                "88090": {"service": "payments-api", "status": "succeeded",
+                          "log_excerpt": "Deployed to staging"},
                 "88200": {"service": "search-indexer", "status": "queued",
                           "log_excerpt": "Waiting for a runner (47m)"},
             },

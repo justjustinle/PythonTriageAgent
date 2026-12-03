@@ -7,6 +7,10 @@ only in what goes into the prompt.
   platform overview. It has never seen your internal docs, so this is the
   hallucination baseline: it will confidently invent plausible-looking CLI
   commands. Every other architecture should beat it on correctness.
+* **Long-context ("stuff everything")** — every doc goes into the prompt. No
+  retrieval step to get wrong; what Claude Projects does while project knowledge
+  still fits in context. Cost grows with the size of the knowledge base, so it
+  stops being viable as docs grow (that is where RAG takes over).
 * **RAG** — code retrieves the top-k docs for the question and stuffs them into
   the prompt. The canonical chatbot architecture: cheap, fast, grounded in docs.
   Its ceiling: retrieval is one-shot on the question text, and it cannot reach
@@ -17,7 +21,7 @@ from __future__ import annotations
 
 import json
 
-from .knowledge import ANSWER_GUIDELINES, ANSWER_SCHEMA, DocRetriever
+from .knowledge import ANSWER_GUIDELINES, ANSWER_SCHEMA, Doc, DocRetriever
 from .llm import LLMBackend
 from .models import AgentResult, AgentStep, ChatAnswer, Question
 
@@ -31,6 +35,14 @@ CLOSED_BOOK_SYSTEM_PROMPT = f"""\
 
 You do not have access to the platform documentation for this question; answer
 from what you know.
+
+{ANSWER_GUIDELINES}"""
+
+LONG_CONTEXT_SYSTEM_PROMPT = f"""\
+{PLATFORM_OVERVIEW}
+
+The complete platform documentation is provided with the question. Answer from
+it. If the docs don't cover it, say so rather than guessing.
 
 {ANSWER_GUIDELINES}"""
 
@@ -92,5 +104,33 @@ class RAGAssistant:
         result = AgentResult(
             answer=ChatAnswer.from_dict(json.loads(response.text)), steps=[step]
         )
+        result.add_usage(response)
+        return result
+
+
+class LongContextAssistant:
+    """Puts the entire doc set in the prompt — no retrieval, one call."""
+
+    def __init__(self, backend: LLMBackend, docs: list[Doc]) -> None:
+        self.backend = backend
+        self.docs = docs
+        # Built once and kept byte-identical across questions so the docs prefix
+        # is cacheable (prompt caching makes this architecture much cheaper at scale).
+        self._context = "\n\n".join(f"[{d.id}] {d.title}\n{d.body}" for d in docs)
+
+    def run(self, question: Question) -> AgentResult:
+        response = self.backend.complete(
+            system=LONG_CONTEXT_SYSTEM_PROMPT,
+            messages=[
+                {
+                    "role": "user",
+                    "content": f"--- Platform docs ---\n{self._context}\n\n{question.render()}",
+                }
+            ],
+            output_schema=ANSWER_SCHEMA,
+        )
+        step = AgentStep(tool="load_all_docs", tool_input={"n_docs": len(self.docs)},
+                         result=json.dumps([d.as_dict() for d in self.docs]))
+        result = AgentResult(answer=ChatAnswer.from_dict(json.loads(response.text)), steps=[step])
         result.add_usage(response)
         return result
