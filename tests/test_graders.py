@@ -1,0 +1,42 @@
+from platform_assistant import ChatAnswer, Intent, Question, ScriptedBackend
+from platform_assistant.evaluation import LLMJudge, LabeledQuestion, grade
+from platform_assistant.llm import json_response
+
+EXAMPLE = LabeledQuestion(
+    question=Question(id="Q-1", text="I need prod access"),
+    expected_intent=Intent.ACCESS_REQUEST,
+    required_facts=(("plat access request prod",), ("on-call", "oncall")),
+    forbidden=("standing access is granted",),
+    expected_sources=("DOC-106",),
+    reference="plat access request prod; on-call approves.",
+)
+KNOWN = {"DOC-106", "DOC-101"}
+
+
+def test_grade_correct_answer_ignores_backticks_and_case():
+    answer = ChatAnswer(answer="Run `plat access request prod --reason x`. The On-Call approves.",
+                        intent=Intent.ACCESS_REQUEST, sources=["DOC-106"])
+    g = grade(EXAMPLE, answer, KNOWN)
+    assert g.correct
+    assert g.intent_correct and g.escalation_correct
+    assert g.sources_hit == 1 and g.invented_sources == []
+
+
+def test_grade_flags_missing_facts_forbidden_and_invented_citations():
+    answer = ChatAnswer(answer="Standing access is granted via the admin portal.",
+                        intent=Intent.HOW_TO, sources=["DOC-555"], escalate=True)
+    g = grade(EXAMPLE, answer, KNOWN)
+    assert not g.correct
+    assert g.facts_hit == 0 and len(g.missing_facts) == 2
+    assert g.forbidden_hits == ["standing access is granted"]
+    assert g.invented_sources == ["DOC-555"]
+    assert not g.intent_correct and not g.escalation_correct
+
+
+def test_llm_judge_sends_reference_and_parses_score():
+    backend = ScriptedBackend([json_response({"score": 4, "notes": "minor omission"})])
+    answer = ChatAnswer(answer="Use plat access request prod.", intent=Intent.ACCESS_REQUEST)
+    score, notes = LLMJudge(backend).judge(EXAMPLE, answer)
+    assert score == 4 and notes == "minor omission"
+    content = backend.calls[0].messages[0]["content"]
+    assert "--- Reference answer ---" in content and "Use plat access request prod." in content

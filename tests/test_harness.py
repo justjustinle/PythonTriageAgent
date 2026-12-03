@@ -1,70 +1,84 @@
-from triage_agent import Category, Priority, Ticket, TriageDecision
-from triage_agent.models import AgentResult, AgentStep
-from triage_agent.evaluation import LabeledTicket, evaluate, render_markdown
-
-
-def _example(ticket_id: str, category: Category, priority: Priority) -> LabeledTicket:
-    return LabeledTicket(
-        ticket=Ticket(id=ticket_id, subject="s", body="b", customer_email="x@y.z"),
-        expected_category=category,
-        expected_priority=priority,
-    )
-
+from platform_assistant import ChatAnswer, Intent, Question, ScriptedBackend
+from platform_assistant.evaluation import (
+    LLMJudge,
+    LabeledQuestion,
+    evaluate,
+    render_markdown,
+    render_question_matrix,
+    render_tag_breakdown,
+)
+from platform_assistant.llm import json_response
+from platform_assistant.models import AgentResult, AgentStep
 
 DATASET = [
-    _example("T-1", Category.BILLING, Priority.MEDIUM),
-    _example("T-2", Category.BUG, Priority.HIGH),
+    LabeledQuestion(question=Question(id="Q-1", text="deploy?"), expected_intent=Intent.HOW_TO,
+                    required_facts=(("plat deploy",),), expected_sources=("DOC-101",), tags=("docs",)),
+    LabeledQuestion(question=Question(id="Q-2", text="ci slow?"), expected_intent=Intent.INCIDENT,
+                    required_facts=(("inc-512",),), tags=("live",)),
 ]
+KNOWN = {"DOC-101"}
 
 
-def _perfect(ticket: Ticket) -> AgentResult:
-    expected = {"T-1": (Category.BILLING, Priority.MEDIUM), "T-2": (Category.BUG, Priority.HIGH)}
-    category, priority = expected[ticket.id]
-    return AgentResult(
-        decision=TriageDecision(category=category, priority=priority, summary="s"),
-        steps=[AgentStep(tool="lookup_account", tool_input={}, result="{}")],
-        input_tokens=100,
-        output_tokens=20,
-        llm_calls=2,
-    )
+def _grounded(question: Question) -> AgentResult:
+    answers = {
+        "Q-1": ChatAnswer("Run plat deploy svc --env staging", Intent.HOW_TO, ["DOC-101"]),
+        "Q-2": ChatAnswer("CI is degraded (INC-512).", Intent.INCIDENT),
+    }
+    return AgentResult(answer=answers[question.id],
+                       steps=[AgentStep(tool="search_docs", tool_input={}, result="{}")],
+                       input_tokens=100, output_tokens=20, llm_calls=2)
 
 
-def _always_billing(ticket: Ticket) -> AgentResult:
-    return AgentResult(
-        decision=TriageDecision(category=Category.BILLING, priority=Priority.LOW, summary="s"),
-        llm_calls=1,
-    )
+def _docs_only(question: Question) -> AgentResult:
+    answers = {
+        "Q-1": ChatAnswer("Run plat deploy svc", Intent.HOW_TO, ["DOC-101"]),
+        "Q-2": ChatAnswer("Check your workflow file.", Intent.TROUBLESHOOTING, ["DOC-777"]),
+    }
+    return AgentResult(answer=answers[question.id], llm_calls=1)
 
 
-def _crashes(ticket: Ticket) -> AgentResult:
+def _crashes(question: Question) -> AgentResult:
     raise RuntimeError("boom")
 
 
-def test_evaluate_scores_accuracy_and_cost():
-    rows = evaluate({"perfect": _perfect, "baseline": _always_billing}, DATASET)
-    perfect, baseline = rows
+def test_evaluate_scores_quality_and_cost():
+    grounded, docs_only = evaluate({"grounded": _grounded, "docs-only": _docs_only}, DATASET, KNOWN)
 
-    assert perfect.category_accuracy == 1.0
-    assert perfect.priority_accuracy == 1.0
-    assert perfect.avg_llm_calls == 2.0
-    assert perfect.avg_tool_calls == 1.0
-    assert perfect.input_tokens == 200
+    assert grounded.answer_accuracy == 1.0
+    assert grounded.intent_accuracy == 1.0
+    assert grounded.citation_recall == 1.0
+    assert grounded.avg_llm_calls == 2.0 and grounded.avg_tool_calls == 1.0
+    assert grounded.input_tokens == 200
 
-    assert baseline.category_accuracy == 0.5
-    assert baseline.priority_accuracy == 0.0
+    assert docs_only.answer_accuracy == 0.5
+    assert docs_only.invented_citations == 1
+    assert docs_only.accuracy_for_tag("docs") == 1.0
+    assert docs_only.accuracy_for_tag("live") == 0.0
 
 
 def test_evaluate_counts_failures_without_aborting():
-    rows = evaluate({"crashy": _crashes}, DATASET)
-    (row,) = rows
+    (row,) = evaluate({"crashy": _crashes}, DATASET, KNOWN)
     assert row.failures == 2
-    assert row.category_accuracy == 0.0
-    assert len(row.errors) == 2
+    assert row.answer_accuracy == 0.0
     assert "boom" in row.errors[0]
 
 
-def test_render_markdown_produces_table():
-    rows = evaluate({"perfect": _perfect}, DATASET)
+def test_evaluate_with_judge():
+    judge = LLMJudge(ScriptedBackend([json_response({"score": 5, "notes": ""}),
+                                      json_response({"score": 3, "notes": ""})]))
+    (row,) = evaluate({"grounded": _grounded}, DATASET, KNOWN, judge=judge)
+    assert row.judge_mean == 4.0
+    assert "Judge (1-5)" in render_markdown([row])
+
+
+def test_renderers():
+    rows = evaluate({"grounded": _grounded, "docs-only": _docs_only}, DATASET, KNOWN)
     table = render_markdown(rows)
-    assert table.splitlines()[0].startswith("| Architecture |")
-    assert "| perfect | 100% | 100% |" in table
+    assert table.splitlines()[0].startswith("| Architecture | Correct |")
+    assert "| grounded | 100% |" in table
+
+    tags = render_tag_breakdown(rows)
+    assert "| docs-only | 100% | 0% |" in tags
+
+    matrix = render_question_matrix(rows)
+    assert "| Q-2 | pass | miss: inc-512 |" in matrix

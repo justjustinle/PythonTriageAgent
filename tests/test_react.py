@@ -1,110 +1,96 @@
 import json
 
 import pytest
+from conftest import answer_payload
 
-from triage_agent import Category, Priority, ReActAgent, ScriptedBackend
-from triage_agent.llm import LLMResponse, ToolCall
+from platform_assistant import Intent, ReActAgent, ScriptedBackend
+from platform_assistant.llm import LLMResponse, ToolCall
 
 
-def _submit(category="billing", priority="medium"):
+def _submit(**overrides):
     return LLMResponse(
-        tool_calls=(
-            ToolCall(
-                id="tc_final",
-                name="submit_triage",
-                input={
-                    "category": category,
-                    "priority": priority,
-                    "summary": "Duplicate charge, refund needed",
-                    "rationale": "Billing history shows a failed retry, not a double charge.",
-                },
-            ),
-        ),
+        tool_calls=(ToolCall(id="tc_final", name="submit_answer", input=answer_payload(**overrides)),),
         stop_reason="tool_use",
         input_tokens=500,
         output_tokens=80,
     )
 
 
-def test_react_investigates_then_submits(executor, ticket):
+def test_react_chains_lookups_then_submits(executor, question):
     backend = ScriptedBackend(
         [
             LLMResponse(
-                text="Checking the account first.",
-                tool_calls=(
-                    ToolCall(id="tc_1", name="lookup_account", input={"email": "sam@startup.dev"}),
-                ),
+                text="Find the owning team first.",
+                tool_calls=(ToolCall(id="tc_1", name="lookup_service", input={"service": "notif-service"}),),
                 stop_reason="tool_use",
-                input_tokens=400,
-                output_tokens=50,
             ),
             LLMResponse(
-                tool_calls=(
-                    ToolCall(id="tc_2", name="get_billing_history", input={"account_id": "acct_2002"}),
-                ),
+                tool_calls=(ToolCall(id="tc_2", name="search_docs", input={"query": "secrets vault"}),),
                 stop_reason="tool_use",
-                input_tokens=450,
-                output_tokens=40,
             ),
             _submit(),
         ]
     )
-    agent = ReActAgent(backend, executor)
-    result = agent.run(ticket)
+    result = ReActAgent(backend, executor).run(question)
 
-    assert result.decision.category is Category.BILLING
-    assert result.decision.priority is Priority.MEDIUM
+    assert result.answer.intent is Intent.HOW_TO
+    assert "secret/growth/notif-service" in result.answer.answer
     assert result.llm_calls == 3
-    assert [s.tool for s in result.steps] == ["lookup_account", "get_billing_history"]
-    assert not any(s.is_error for s in result.steps)
+    assert [s.tool for s in result.steps] == ["lookup_service", "search_docs"]
 
-    # Second request must echo the tool_use block and return the result in a
-    # single user message with a matching tool_use_id.
-    second_call = backend.calls[1]
-    assistant_turn = second_call.messages[1]
-    assert assistant_turn["role"] == "assistant"
+    # Second request echoes the tool_use block and returns its result in one
+    # user message with a matching tool_use_id.
+    second = backend.calls[1]
+    assistant_turn = second.messages[1]
     assert any(b.get("type") == "tool_use" and b["id"] == "tc_1" for b in assistant_turn["content"])
-    tool_result_turn = second_call.messages[2]
-    assert tool_result_turn["role"] == "user"
-    (block,) = tool_result_turn["content"]
+    (block,) = second.messages[2]["content"]
     assert block["tool_use_id"] == "tc_1"
-    assert json.loads(block["content"])["plan"] == "pro"
+    assert json.loads(block["content"])["team"] == "growth"
 
 
-def test_react_nudges_when_model_stops_without_submitting(executor, ticket):
+def test_react_echoes_raw_content_including_thinking(executor, question):
+    raw = (
+        {"type": "thinking", "thinking": "", "signature": "sig"},
+        {"type": "tool_use", "id": "tc_1", "name": "check_platform_status", "input": {"component": "ci"}},
+    )
     backend = ScriptedBackend(
         [
-            LLMResponse(text="This looks like billing.", stop_reason="end_turn"),
+            LLMResponse(
+                tool_calls=(ToolCall(id="tc_1", name="check_platform_status", input={"component": "ci"}),),
+                stop_reason="tool_use",
+                raw_content=raw,
+            ),
             _submit(),
         ]
     )
-    result = ReActAgent(backend, executor).run(ticket)
-    assert result.decision.category is Category.BILLING
-    # The nudge turn asks for submit_triage explicitly.
-    assert "submit_triage" in backend.calls[1].messages[-1]["content"]
+    ReActAgent(backend, executor).run(question)
+    assert backend.calls[1].messages[1]["content"] == list(raw)
 
 
-def test_react_raises_after_max_steps(executor, ticket):
+def test_react_nudges_when_model_replies_in_prose(executor, question):
+    backend = ScriptedBackend([LLMResponse(text="It's in Vault.", stop_reason="end_turn"), _submit()])
+    result = ReActAgent(backend, executor).run(question)
+    assert result.answer.sources == ["DOC-103"]
+    assert "submit_answer" in backend.calls[1].messages[-1]["content"]
+
+
+def test_react_raises_after_max_steps(executor, question):
     never_submits = LLMResponse(
-        tool_calls=(ToolCall(id="tc", name="check_service_status", input={"component": "api"}),),
+        tool_calls=(ToolCall(id="tc", name="check_platform_status", input={"component": "ci"}),),
         stop_reason="tool_use",
     )
-    backend = ScriptedBackend([never_submits] * 3)
     with pytest.raises(RuntimeError, match="did not submit"):
-        ReActAgent(backend, executor, max_steps=3).run(ticket)
+        ReActAgent(ScriptedBackend([never_submits] * 3), executor, max_steps=3).run(question)
 
 
-def test_react_tool_errors_are_fed_back_not_raised(executor, ticket):
+def test_react_tool_errors_are_fed_back_not_raised(executor, question):
     backend = ScriptedBackend(
         [
-            LLMResponse(
-                tool_calls=(ToolCall(id="tc_1", name="lookup_account", input={}),),  # missing email
-                stop_reason="tool_use",
-            ),
+            LLMResponse(tool_calls=(ToolCall(id="tc_1", name="lookup_service", input={}),), stop_reason="tool_use"),
             _submit(),
         ]
     )
-    result = ReActAgent(backend, executor).run(ticket)
+    result = ReActAgent(backend, executor).run(question)
     assert result.steps[0].is_error
     (block,) = backend.calls[1].messages[2]["content"]
     assert block["is_error"] is True
