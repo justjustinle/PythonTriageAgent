@@ -3,12 +3,12 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "triage-agent"
+name = "platform-assistant"
 version = "0.1.0"
-description = "Support-ticket triage agent prototypes: router/classifier, ReAct, plan-and-execute, and reflection architectures with an evaluation harness."
+description = "Platform enablement chatbot prototypes: closed-book, RAG, ReAct, plan-and-execute, reflection and cascade architectures with an evaluation harness for comparing them."
 requires-python = ">=3.10"
 dependencies = [
-    "anthropic>=0.90.0",
+    "anthropic>=2.16.0",
 ]
 
 [project.optional-dependencies]

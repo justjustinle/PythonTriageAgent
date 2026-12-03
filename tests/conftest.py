@@ -1,18 +1,30 @@
 import pytest
 
-from triage_agent import HelpdeskStore, Ticket, ToolExecutor
+from platform_assistant import PlatformStore, Question, ToolExecutor
 
 
 @pytest.fixture
-def executor() -> ToolExecutor:
-    return ToolExecutor(HelpdeskStore.with_sample_data())
+def store() -> PlatformStore:
+    return PlatformStore.with_sample_data()
 
 
 @pytest.fixture
-def ticket() -> Ticket:
-    return Ticket(
-        id="T-42",
-        subject="Charged twice this month",
-        body="Our invoice shows two $96 charges. Please refund one. We're on pro.",
-        customer_email="sam@startup.dev",
-    )
+def executor(store) -> ToolExecutor:
+    return ToolExecutor(store)
+
+
+@pytest.fixture
+def question() -> Question:
+    return Question(id="Q-42", text="Where should I store the API key for notif-service?")
+
+
+def answer_payload(**overrides) -> dict:
+    payload = {
+        "answer": "Store it in Vault at secret/growth/notif-service.",
+        "intent": "how_to",
+        "sources": ["DOC-103"],
+        "escalate": False,
+        "confidence": 0.9,
+    }
+    payload.update(overrides)
+    return payload

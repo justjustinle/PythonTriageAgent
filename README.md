@@ -1,114 +1,161 @@
-# Python Triage Agent
+# Platform Enablement Assistant — architecture comparison
 
-Working prototypes of a support-ticket triage agent built on the Anthropic
-Messages API, comparing four architectures — **router/classifier**, **ReAct**,
-**plan-and-execute**, and **reflection** — with an evaluation harness that
-measures the accuracy/cost/latency trade-offs between them.
+Working prototypes of a **platform enablement chatbot** (the assistant that
+answers engineers' questions about an internal developer platform: deploys,
+CI, databases, secrets, quotas, prod access) built on the Anthropic Messages
+API. It implements six architectures side by side, plus an evaluation harness
+that shows which ones answer which kinds of questions better or worse, and
+what each one costs.
 
-The domain is a simulated B2B SaaS helpdesk: tickets arrive, the system must
-assign a category (`billing`, `bug`, `account_access`, `feature_request`,
-`security`, `other`), a priority, and route to the owning queue. Tools
-(account lookup, known-issue search, service status, billing history) run
-against an in-memory `HelpdeskStore`, so every architecture is exercisable and
-testable fully offline.
+The platform is simulated: docs, a service catalog, platform status, team
+quotas, and CI runs live in an in-memory `PlatformStore`, so every
+architecture can be run and tested fully offline.
 
 ## Layout
 
 ```
-src/triage_agent/
-├── llm.py                  # LLMBackend protocol: AnthropicBackend (claude-opus-4-8,
-│                           #   adaptive thinking, structured outputs) + ScriptedBackend
-├── models.py               # Ticket, TriageDecision, Category/Priority, queue routing
-├── tools.py                # Messages-API tool schemas + simulated helpdesk executor
-├── router.py               # Pattern 1: single schema-constrained classification call
+src/platform_assistant/
+├── llm.py              # LLMBackend protocol: AnthropicBackend (claude-opus-5-5, adaptive
+│                       #   thinking, effort, structured outputs, refusal fallbacks) + ScriptedBackend
+├── models.py           # Question (with chat history), ChatAnswer, Intent, AgentResult
+├── knowledge.py        # Docs + live platform state, TF-IDF retriever, tool schemas & executor,
+│                       #   the shared answer schema
+├── baselines.py        # 1. closed-book   2. RAG
 ├── agents/
-│   ├── react.py            # Pattern 2: ReAct tool-use loop, finishes via submit_triage
-│   ├── plan_execute.py     # Pattern 3: plan → execute → synthesize (fixed 2 LLM calls)
-│   └── reflection.py       # Pattern 4: critic pass over any inner strategy
+│   ├── react.py        # 3. ReAct tool-use loop, finishes via submit_answer
+│   ├── plan_execute.py # 4. plan -> execute -> synthesize (fixed 2 LLM calls)
+│   ├── reflection.py   # 5. critic pass over any inner architecture
+│   └── cascade.py      # 6. cheap path first, escalate to an agent on low confidence
 └── evaluation/
-    ├── dataset.py          # Labeled tickets, incl. deliberately misleading ones
-    └── harness.py          # Accuracy / tokens / tool calls / latency comparison
+    ├── dataset.py      # Labeled questions, tagged by what they require
+    ├── graders.py      # Deterministic fact/citation grader + optional LLM judge
+    └── harness.py      # Runs architectures, renders comparison tables
 ```
 
-## The four architectures
+## Knowledge: docs vs live state
 
-### 1. Router/classifier (`router.py`)
-One structured-output call maps ticket → `{category, priority, confidence}`;
-plain code maps category → queue. **Cheapest, fastest, most predictable.** Its
-ceiling: it can only judge the ticket's surface text. Ticket T-1003 ("billing
-page is broken") reads as billing, but the evidence (payments component
-degraded) says product incident — a classifier can't know that.
+The comparison hinges on two kinds of knowledge:
 
-### 2. ReAct (`agents/react.py`)
-The model interleaves reasoning and tool calls in a loop, deciding at each step
-whether to gather more evidence or commit by calling a `submit_triage` tool
-(a clean termination signal — no fragile "parse the final text" step). The
-loop echoes `tool_use` blocks back verbatim and returns all `tool_result`
-blocks for a turn in a single user message, per API contract. **Most flexible
-on messy tickets; least predictable cost** — the trajectory length is
-model-chosen, so guardrails matter (`max_steps`, a nudge when the model stops
-without submitting).
+- **Static docs** (golden paths, runbooks, policies: `DOC-101`…`DOC-108`).
+  Plain RAG can reach these.
+- **Live state**: which team owns a service, whether CI is degraded right now,
+  a team's quota usage, why pipeline run 88123 failed. Only tool-using
+  architectures can reach it, and some questions need *chained* lookups
+  (service → owning team → `secret/<team>/<service>`).
 
-### 3. Plan-and-execute (`agents/plan_execute.py`)
-Decomposes the loop: one call plans an ordered list of tool invocations, code
-executes them all, one call synthesizes the evidence into a decision. **Exactly
-2 LLM calls per ticket regardless of tool count** — predictable cost and
-latency, and the execute phase is parallelizable. The trade-off: the plan
-can't react to what the tools return. If `lookup_account` reveals something
-surprising, there's no re-plan step to chase it.
+Tools: `search_docs`, `lookup_service`, `check_platform_status`,
+`get_team_quota`, `get_pipeline_run`, and `submit_answer` (the ReAct
+termination signal).
 
-### 4. Reflection (`agents/reflection.py`)
-Wraps any inner strategy and adds a critic: a second schema-constrained call
-reviews the draft decision *against the gathered evidence* and either approves
-or revises. Targets the anchoring failure mode (drafts that follow the
-customer's framing instead of the evidence) for the fixed cost of +1 LLM call.
-Composable — `ReflectionAgent(inner=ReActAgent(...))` or over the plain router.
+Every architecture returns the same structured `ChatAnswer`: `answer`,
+`intent` (`how_to`, `troubleshooting`, `access_request`, `capacity`,
+`incident`, `out_of_scope`), `sources` (doc ids), `escalate`, `confidence`.
 
-## Evaluation trade-offs
+## The six architectures
 
-`evaluation/harness.py` runs each architecture over the labeled dataset and
-reports category/priority accuracy, LLM calls, tool calls, tokens, latency,
-and failure count. How to read it:
+| # | Architecture | LLM calls | Can reach | Expected strength | Expected weakness |
+|---|---|---|---|---|---|
+| 1 | **Closed-book** (`ClosedBookAssistant`) | 1 | Nothing internal | Floor for cost/latency | Invents plausible CLI commands; the hallucination baseline |
+| 2 | **RAG** (`RAGAssistant`) | 1 | Docs (top-k) | Most how-to/policy questions, cheaply | Can't see live state; one-shot retrieval |
+| 3 | **ReAct** (`ReActAgent`) | 2–8 | Docs + live state, chained | Troubleshooting, multi-hop, "is it me or the platform?" | Variable cost and latency; needs loop guardrails |
+| 4 | **Plan-and-execute** (`PlanAndExecuteAgent`) | 2 | Docs + live state, planned upfront | Predictable cost with tool access | Can't chase what a tool returns (the multi-hop gap) |
+| 5 | **Reflection** (`ReflectionAgent(inner=…)`) | inner + 1 | Whatever the inner one gathered | Removes invented commands/doc ids, catches false premises | +1 call per question, often redundant on easy ones |
+| 6 | **Cascade** (`CascadeAssistant(primary, fallback)`) | 1, or 1 + fallback | RAG first, ReAct when confidence is low | Agent-level quality on hard questions at RAG cost on easy ones | Only as good as the cheap path's confidence calibration |
 
-| Architecture | Wins when | Pays with |
+Multi-turn chat is supported: `Question.history` carries earlier turns, and
+RAG folds earlier user turns into its retrieval query, so a follow-up like
+"and for production?" retrieves the right doc.
+
+## Evaluation
+
+Free-text answers are graded deterministically in `evaluation/graders.py`:
+
+- **Correct**: every *required fact* is present (each fact accepts several
+  phrasings; matching ignores case and backticks) and no *forbidden claim*
+  appears.
+- **Fact recall**: partial credit across required facts.
+- **Citations**: recall of the expected doc ids, plus a count of **invented**
+  doc ids (ids that don't exist, which is a direct hallucination signal).
+- **Intent** and **escalation** accuracy.
+- Cost: LLM calls, tool calls, tokens, latency, failures (crashes, refusals,
+  never answering).
+
+The optional `LLMJudge` scores each answer 1–5 against a reference answer,
+for things string matching can't see. Treat it as a secondary signal.
+
+Each question is tagged by what it needs, and the **tag breakdown table** is
+the main output for choosing an architecture:
+
+| Tag | What it tests | Example |
 |---|---|---|
-| Router | High volume, clean tickets, tight latency/cost budget | Accuracy ceiling on evidence-dependent tickets |
-| ReAct | Messy tickets needing adaptive investigation | Variable cost/latency, needs loop guardrails |
-| Plan-and-execute | Predictable cost + auditability requirements | Can't adapt mid-trajectory |
-| Reflection | Accuracy-critical routing (e.g. security queue) | +1 call per ticket, mostly redundant on easy ones |
-
-A practical production shape this suggests: **route with the classifier, and
-escalate to an agentic path only when confidence is low** — the eval harness
-gives you the numbers to pick the escalation threshold.
-
-Accuracy alone never picks the architecture. The dataset deliberately includes
-tickets where surface wording and evidence disagree; those are the rows where
-the extra LLM calls of ReAct/reflection buy real accuracy, and the clean
-tickets are where they're wasted spend.
+| `docs` | Answerable from docs alone | "How do I deploy to staging?" |
+| `live` | Needs live platform state | "Run 88123 failed, what's wrong?" / "CI queued 45 min — is it me?" |
+| `multi_hop` | Needs chained lookups | "Where do I store a key for notif-service?" (→ team `growth`) |
+| `premise` | False premise to correct | "How do I upgrade payments-api to Java 21?" (unsupported) |
+| `follow_up` | Only makes sense with history | "And for production?" |
+| `scope` | Not a platform question | "Can you approve my PTO?" |
 
 ## Running it
 
 ```bash
 pip install -e ".[dev]"
+```
 
-# Offline test suite (no API key needed — uses ScriptedBackend)
+Run the offline test suite (no API key needed; uses `ScriptedBackend`):
+
+```bash
 pytest
+```
 
-# Live evaluation against the Anthropic API (needs ANTHROPIC_API_KEY)
+Run the live comparison. Authenticate first with `ant auth login` (or set `ANTHROPIC_API_KEY`):
+
+```bash
 python examples/run_eval.py
 ```
 
-The live eval prints a markdown table comparing all four architectures on the
-labeled dataset.
+Useful variations:
+
+```bash
+python examples/run_eval.py --effort low --judge
+```
+
+```bash
+python examples/run_eval.py --only rag react cascade-rag->react
+```
+
+The script prints three markdown tables: the overall trade-off table, answer
+accuracy per question tag, and a per-question pass/miss grid showing which
+facts each architecture missed.
+
+### Adapting it to your platform
+
+1. Replace `SAMPLE_DOCS` and the `PlatformStore.with_sample_data()` fixtures in
+   `knowledge.py` with your real docs (or point `DocRetriever` at your real
+   index) and wire the tool handlers to your real catalog/status/CI APIs.
+2. Replace `LABELED_QUESTIONS` with real questions from your support channel.
+   Tag them, and write required facts as the exact commands/paths a correct
+   answer must contain. 30–100 questions gives you usable signal; the 11 here
+   are a starting point.
+3. Re-run with a few `--effort` levels. For chat Q&A, lower effort often holds
+   quality at lower cost and latency, but measure it instead of assuming.
 
 ## Implementation notes
 
-- **Backend abstraction** (`llm.py`): agents are written against real
-  Messages-API shapes (tool_use/tool_result blocks), so `ScriptedBackend` in
-  tests exercises the exact code paths the live backend uses.
-- **Model & API usage**: `claude-opus-4-8` with adaptive thinking;
-  `output_config.format` (JSON schema) for every structured decision — no
-  prompt-parsed JSON.
+- **Model and API usage**: `claude-opus-5-5` with adaptive thinking and an
+  explicit `effort` (Opus 5.5 defaults to `medium`). `output_config.format`
+  (JSON schema) is used for every structured answer, plan, critique, and
+  judgement, so nothing parses JSON out of prose.
+- **Refusal fallbacks**: `AnthropicBackend` enables server-side fallbacks
+  (`fallbacks="default"`, beta `server-side-fallback-2026-07-01`) so a
+  safety-classifier decline is retried on a fallback model in the same call.
+  A refusal of the whole chain raises `LLMRefusalError`, and a `max_tokens`
+  cut-off raises `LLMTruncatedError`. The harness counts both as failures.
+  Pass `fallbacks=False` to turn fallbacks off.
+- **Tool loop correctness**: the ReAct loop echoes the assistant content back
+  verbatim, thinking blocks included (`LLMResponse.raw_content`). It also
+  returns every `tool_result` for a turn in a single user message.
 - **Tool errors are content, not exceptions**: the executor returns
-  `is_error: true` tool results so agents can recover mid-trajectory; the eval
-  harness separately counts trajectories that fail outright.
+  `is_error: true` results so agents can recover mid-trajectory.
+- **Backend abstraction**: the architectures are written against real
+  Messages-API shapes, so `ScriptedBackend` in tests exercises the same code
+  paths as the live backend.

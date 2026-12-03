@@ -1,60 +1,42 @@
-from triage_agent import Category, Priority, ReflectionAgent, ScriptedBackend, TriageRouter
-from triage_agent.llm import json_response
+from conftest import answer_payload
+
+from platform_assistant import ClosedBookAssistant, Intent, ReflectionAgent, ScriptedBackend
+from platform_assistant.llm import json_response
 
 
-def _router_draft(category="billing", priority="medium"):
-    return json_response(
-        {
-            "category": category,
-            "priority": priority,
-            "summary": "Draft summary",
-            "rationale": "Draft rationale",
-            "confidence": 0.7,
-        }
-    )
-
-
-def test_reflection_keeps_approved_draft(ticket):
+def test_reflection_keeps_approved_draft(question):
     backend = ScriptedBackend(
         [
-            _router_draft(),
-            json_response({"verdict": "approve", "critique": "Evidence supports it.", "revision": None}),
+            json_response(answer_payload()),
+            json_response({"verdict": "approve", "critique": "Supported.", "revision": None}),
         ]
     )
-    agent = ReflectionAgent(inner=TriageRouter(backend), backend=backend)
-    result = agent.run(ticket)
+    result = ReflectionAgent(inner=ClosedBookAssistant(backend), backend=backend).run(question)
 
-    assert result.decision.category is Category.BILLING
-    assert result.llm_calls == 2  # draft + critique
-
-    critic_call = backend.calls[1]
-    prompt = critic_call.messages[0]["content"]
-    assert "--- Draft decision ---" in prompt
-    assert "Charged twice" in prompt
+    assert result.llm_calls == 2
+    assert result.route == ["reflection:approved"]
+    prompt = backend.calls[1].messages[0]["content"]
+    assert "--- Draft answer ---" in prompt
+    assert "(no evidence was gathered)" in prompt
 
 
-def test_reflection_applies_revision(ticket):
+def test_reflection_applies_revision(question):
+    hallucinated = answer_payload(answer="Run `plat secrets add --service notif-service`.",
+                                  sources=["DOC-999"])
     backend = ScriptedBackend(
         [
-            _router_draft(category="billing", priority="medium"),
+            json_response(hallucinated),
             json_response(
                 {
                     "verdict": "revise",
-                    "critique": "Payments component is degraded — this is a product incident.",
-                    "revision": {
-                        "category": "bug",
-                        "priority": "high",
-                        "summary": "Billing page failing due to degraded payments component",
-                        "rationale": "Service status shows payments degraded.",
-                        "confidence": 0.9,
-                    },
+                    "critique": "`plat secrets add` and DOC-999 are not in the evidence.",
+                    "revision": answer_payload(),
                 }
             ),
         ]
     )
-    agent = ReflectionAgent(inner=TriageRouter(backend), backend=backend)
-    result = agent.run(ticket)
+    result = ReflectionAgent(inner=ClosedBookAssistant(backend), backend=backend).run(question)
 
-    assert result.decision.category is Category.BUG
-    assert result.decision.priority is Priority.HIGH
-    assert result.decision.queue == "engineering"
+    assert result.answer.intent is Intent.HOW_TO
+    assert result.answer.sources == ["DOC-103"]
+    assert result.route == ["reflection:revised"]
