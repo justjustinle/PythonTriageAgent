@@ -10,12 +10,13 @@ numbers say, and the questions I expect to be asked.
 **30 seconds.**
 I built a platform enablement chatbot, the assistant engineers ask about
 deploys, CI failures, quotas and prod access. I implemented it seven ways,
-from a single model call up to tool-using agents. I built an evaluation
-harness that grades every answer on correctness, grounding and cost. The main
-finding is that the right architecture depends on what kind of question is
-being asked. Doc-only questions are solved cheaply with RAG. Questions about
-live platform state need tools, and the cheapest accurate option was a
-plan-and-execute agent, not the open-ended ReAct loop.
+from a single model call up to tool-using agents, and built an evaluation
+harness that grades every answer on correctness, grounding, dollar cost and
+latency, over repeated runs. The main finding is that the right architecture
+depends on what kind of question is being asked. Doc questions are solved
+cheaply with RAG or long-context. Questions about live platform state need
+tools. And when one lookup depends on another's result, an adaptive ReAct
+loop got 100% where plan-and-execute got 50%.
 
 **2 minutes:** add these points, in this order:
 1. *Why this problem.* The bot has two kinds of knowledge. **Static docs**
@@ -23,18 +24,25 @@ plan-and-execute agent, not the open-ended ReAct loop.
    degraded right now). That split is exactly what separates the
    architectures.
 2. *What I compared.* Closed-book, long-context, RAG, ReAct,
-   plan-and-execute, reflection, and a cascade.
-3. *How I measured.* Labeled questions, each tagged by what it needs.
+   plan-and-execute, reflection, and two cascade variants.
+3. *How I measured.* 15 labeled questions, each tagged by what it needs.
    Deterministic grading checks for the exact commands a correct answer must
-   contain and flags invented doc ids. The harness also tracks cost in
-   dollars and p50/p95 latency.
-4. *What I found.* Live-state questions went from 33% (RAG) to 100% with
-   tool-using agents. Plan-and-execute matched ReAct's accuracy at a lower
-   cost per correct answer. The cascade underperformed because RAG's
-   self-reported confidence wasn't calibrated.
-5. *What I learned about evals.* I found and fixed a bug in my own grader.
-   I also found my question set couldn't separate plan-and-execute from
-   ReAct, so I added questions that could.
+   contain and flags invented doc ids. The harness also tracks $/correct
+   answer and p50/p95 latency, over 3 repeated runs.
+4. *What I found.*
+   - ReAct was the best single architecture: 93% correct, $0.028/question,
+     5.4s median.
+   - Plan-and-execute was 25% cheaper per question but scored 50% on
+     dependent lookups, because it plans blind.
+   - A cascade (RAG first, ReAct when the answer hedges) reached 96–100%,
+     but escalated so often that it cost more than ReAct alone.
+   - Reflection doubled RAG's cost with no accuracy gain.
+5. *What I learned about evals.*
+   - I found and fixed a bug in my own grader.
+   - My first question set couldn't separate plan-and-execute from ReAct,
+     so I added questions that could, and the prediction held.
+   - The grader still gives docs-only architectures credit for good guesses
+     on some live-state questions. I can explain why, and how I'd fix it.
 
 ---
 
@@ -75,7 +83,7 @@ the harness and comparable on intent and escalation, not just answer text.
 The model answers with no internal docs.
 - **Role:** the floor, and a hallucination test.
 - **Observed:** Opus 5.5 didn't invent commands. It said "I don't have the
-  docs" and gave generic advice. That's safe, but not useful (27% correct).
+  docs" and gave generic advice. That's safe, but not useful (16% correct).
 
 ### Long-context, or "stuff everything" (1 call)
 Every doc goes into the prompt.
@@ -89,12 +97,13 @@ Every doc goes into the prompt.
 ### RAG (1 call)
 A retriever finds the top-k docs (TF-IDF here, standing in for embeddings)
 and puts them in the prompt.
-- **Strength:** cheap, fast, and grounded. It got 80–100% on doc-only
+- **Strength:** cheap, fast, and grounded. It got 100% on doc-only
   questions.
 - **Weaknesses:**
   - Retrieval is one-shot. Follow-ups needed the history folded into the
     query.
-  - It can't reach live state: 33% on `live` and 0% on `multi_hop`.
+  - It can't reach live state: 0% on `multi_hop`, and its 57% on `live` is
+    mostly lucky generic guesses (see finding 6).
 
 ### ReAct (2–8 calls)
 The model loops. It chooses a tool, reads the result, then decides whether
@@ -106,8 +115,9 @@ termination signal.
   nudge when the model replies in prose, and tool errors returned as content
   so it can recover.
 - **Token cost is higher than the call count suggests.** Every turn resends
-  the tool schemas and the growing conversation. It used 41.9k input tokens
-  for 2.0 calls per question on average, versus 27.2k for plan-and-execute.
+  the tool schemas and the growing conversation. Over 15 questions it used 68.0k
+  input tokens for 2.3 calls per question on average, versus 35.5k for
+  plan-and-execute.
 
 ### Plan-and-execute (always 2 calls)
 1. One call plans all tool calls.
@@ -131,16 +141,22 @@ or revises it.
 
 ### Cascade (1 call, or 1 + fallback)
 RAG answers first. If the answer looks doubtful, the question re-runs on
-ReAct.
-- **Two escalation signals:**
-  - **Self-reported confidence.** This failed: RAG wrote "replace `<team>`
-    with your team name" while reporting high confidence. It escalated only
-    1 of 11 questions.
-  - **Hedge detection**, added after that finding. Deterministic patterns on
-    the answer text catch unresolved placeholders (`<team>`, `<run-id>`) and
-    "go check X yourself" when a tool could have checked X. The runner now
-    includes both variants (`cascade-confidence-only` and `cascade`), so the
-    improvement is measured, not assumed.
+ReAct, and you pay for both.
+- **Two escalation triggers, both measured:**
+  - **Self-reported confidence only** (`cascade-confidence-only`). On the
+    first 11 questions it escalated just 1. RAG wrote "replace `<team>` with
+    your team name" while reporting high confidence. On 15 questions it
+    reached 84% mean accuracy.
+  - **Confidence plus hedge detection** (`cascade`). Deterministic patterns
+    on the answer text catch unresolved placeholders (`<team>`, `<run-id>`)
+    and "go check X yourself" when a tool could have checked X. This reached
+    96% mean accuracy (93–100% over 3 runs).
+- **The catch:** the hedge trigger fires on most questions, roughly 80% by
+  the cost arithmetic. So the cascade paid for RAG *and* ReAct almost every
+  time: $0.034/question and 9.3s median, worse than ReAct alone on both.
+- **The lesson:** a cascade only saves money when the escalation rate is
+  low. Tuning the trigger is a precision/recall trade-off between missed bad
+  answers and wasted escalations, and it needs measuring like any classifier.
 
 ---
 
@@ -178,72 +194,111 @@ results can be re-graded without re-running.
 
 ---
 
-## 5. Results so far
+## 5. Results
 
-Settings: `claude-opus-5-5`, effort `low`, the first 11 questions, one run
-each. Costs are computed from measured tokens at list price ($4 per million
-input tokens, $20 per million output), with no caching.
+**Settings:** `claude-opus-5-5`, effort `low`, 15 questions, 3 repeated
+runs. Costs are computed from measured tokens at list price ($4 per million
+input tokens, $20 per million output), with no prompt caching. The tables
+show the last run; the repeat summary shows the spread.
 
-| Architecture | Correct | $/question | $/correct | Avg latency | LLM calls |
+| Architecture | Correct (mean of 3, range) | $/question | $/correct | Latency p50 / p95 | Avg LLM calls |
 |---|---|---|---|---|---|
-| Plan-and-execute | **100%** | $0.021 | **$0.021** | 7.9s | 2.0 |
-| ReAct | 91% | $0.025 | $0.027 | 5.0s | 2.0 |
-| Cascade (confidence only) | 82% | $0.014 | $0.017 | 4.4s | 1.3 |
-| Reflection over RAG | 73% | $0.021 | $0.029 | 6.6s | 2.0 |
-| RAG | 64%, about 73% with the grader fix | $0.011 | $0.017 | 3.9s | 1.0 |
-| Closed-book | 27% | $0.012 | $0.043 | 5.6s | 1.0 |
+| Cascade (confidence + hedges) | **96%** (93–100%) | $0.034 | $0.034 | 9.3s / 12.1s | 2.9 |
+| **ReAct** | **93%** (93–93%) | $0.028 | $0.030 | 5.4s / 6.8s | 2.3 |
+| Cascade (confidence only) | 84% (80–87%) | $0.024 | $0.028 | 4.2s / 12.3s | 2.1 |
+| Plan-and-execute | 82% (80–87%) | $0.021 | $0.026 | 8.4s / 10.0s | 2.0 |
+| Long-context | 73% (73–73%) | $0.014 | $0.018 | 4.5s / 5.7s | 1.0 |
+| RAG | 67% (67–67%) | **$0.011** | **$0.017** | **4.0s** / 5.1s | 1.0 |
+| Reflection over RAG | 67% (last run) | $0.022 | $0.032 | 7.1s / 8.3s | 2.0 |
+| Closed-book | 16% (13–20%) | $0.013 | $0.064 | 6.3s / 7.3s | 1.0 |
 
-By question type:
+By question type (last run; *n* is the number of questions with that tag):
 
-| Architecture | docs | follow_up | live | multi_hop | premise | scope |
-|---|---|---|---|---|---|---|
-| Plan-and-execute | 100% | 100% | 100% | 100% | 100% | 100% |
-| ReAct | 100% | 100% | 100% | 100% | 0% | 100% |
-| Cascade | 100% | 100% | 67% | 0% | 100% | 100% |
-| Reflection over RAG | 100% | 100% | 33% | 0% | 100% | 100% |
-| RAG | 80% | 100% | 33% | 0% | 100% | 100% |
-| Closed-book | 20% | 0% | 0% | 0% | 100% | 100% |
+| Architecture | dependent (4) | docs (5) | follow_up (1) | live (7) | multi_hop (2) | premise (1) | scope (1) |
+|---|---|---|---|---|---|---|---|
+| Cascade | 100% | 100% | 100% | 100% | 100% | 100% | 100% |
+| ReAct | **100%** | 100% | 100% | 100% | 100% | 0% | 100% |
+| Cascade (confidence only) | 100% | 100% | 100% | 86% | 0% | 100% | 100% |
+| Plan-and-execute | **50%** | 100% | 100% | 71% | 100% | 0% | 100% |
+| Long-context | 50% | 100% | 100% | 57% | 0% | 100% | 100% |
+| RAG | 50% | 100% | 100% | 57% | 0% | 0% | 100% |
+| Reflection over RAG | 50% | 100% | 100% | 43% | 0% | 100% | 100% |
+| Closed-book | 0% | 20% | 0% | 0% | 0% | 100% | 100% |
 
-**Not run yet:** long-context, the hedge-aware cascade, and the 4 new
-`dependent` questions (Q-12 to Q-15). Re-run with:
-
-```bash
-python examples/run_eval.py --effort low --repeats 3 --out results.json
-```
-
-Then update this section. If plan-and-execute drops on `dependent` while
-ReAct holds, that's the key result for the interview.
+**How to read it:**
+- **Every architecture with docs scored 100% on doc questions.** The
+  differences are entirely in live-state and dependent questions, and in
+  cost.
+- **Plan-and-execute's dependent misses are Q-12 and Q-14,** the two where
+  the second lookup needs the team name from the first ("Is notif-service
+  close to its CPU quota?"). It couldn't plan a quota lookup without knowing
+  the team. ReAct looked up the service, read `team: growth`, and then
+  checked growth's quota.
+- **Treat one-question differences as noise.** One question moves a score by
+  about 7 points, and plan-and-execute and both cascades varied by that much
+  between runs.
+- **Treat the `premise` column as noise too.** It's a single question (Q-08,
+  Java 21), and which architectures pass it changed between runs. That
+  suggests phrasing sensitivity in the grader, not a real capability
+  difference.
+- **RAG and long-context are over-credited on `live` (57%).** They can't see
+  live state, so those passes are good generic guesses that happen to
+  contain the accepted phrases. See finding 6.
 
 ---
 
 ## 6. Key findings
 
-1. **Question type picks the architecture, not the overall score.** RAG and
-   the agents tie on docs questions. On live-state questions, RAG scored 33%
-   and the agents scored 100%. The overall score blends those two very
-   different results.
-2. **Tools are the step change; extra reasoning isn't.** Reflection, a
-   second pass of reasoning, added cost but couldn't fix missing information.
-   Access to live state is what moved accuracy.
-3. **Plan-and-execute beat ReAct on cost per correct answer.** It was about
-   20% cheaper per correct answer ($0.021 vs $0.027), because its synthesis call sees compact
-   evidence instead of a growing transcript with tool schemas. The trade-off
-   is latency: two sequential calls at 7.9s versus 5.0s.
-4. **Self-reported confidence was not calibrated.** The cascade's
-   confidence-only escalation missed answers that were confidently
-   incomplete. Deterministic checks on the output text are more reliable
-   triggers than asking the model how sure it is.
-5. **A modern model with no docs refuses rather than hallucinates.** No
-   invented doc ids and no made-up commands, but generic advice is useless
-   to an engineer. Grounding is what makes the bot useful, not what makes it
-   safe.
-6. **The eval needed debugging as much as the bot did.**
-   - **A grader bug.** The forbidden phrase "standing access" also matched
-     correct answers saying "standing access is *not* granted". Reading the
-     failing answers, not just the scores, caught it.
-   - **A dataset gap.** Plan-and-execute's 100% exposed that none of my
-     questions needed an adaptive tool chain. I added the `dependent` tag to
-     test that.
+1. **Question type picks the architecture, not the overall score.** On doc
+   questions every grounded architecture scored 100%, and RAG did it for
+   $0.011. On dependent lookups the spread was 50% to 100%. A single average
+   hides both facts.
+2. **The prediction held: adaptivity matters exactly when lookups depend on
+   each other.**
+   - ReAct: 100% on dependent questions.
+   - Plan-and-execute: 50%. It passed the dependent questions whose second
+     lookup could be guessed (check CI status) and failed the ones that
+     needed a value from the first result (the owning team).
+   - This is the cleanest result in the project, because I predicted it
+     before measuring it.
+3. **ReAct was the best single architecture.**
+   - 93% correct, identical across 3 runs.
+   - Faster than plan-and-execute (5.4s vs 8.4s median), because it often
+     needs one tool round, not a forced plan step.
+   - It costs 34% more per question than plan-and-execute, but per *correct*
+     answer the gap shrinks to about 15% ($0.030 vs $0.026).
+4. **Cascades only pay off at a low escalation rate.**
+   - Hedge detection fixed the cascade's accuracy (84% → 96%) but escalated
+     about 80% of questions.
+   - As a result it cost more and ran slower than just using ReAct.
+   - The trigger is a classifier and needs tuning like one. Also, my question
+     set is about half live-state questions; real traffic is probably mostly
+     doc questions, where the cascade's economics would look much better.
+5. **Extra reasoning doesn't replace missing information.**
+   - Reflection over RAG scored the same 67% as RAG at about double the cost.
+   - The critic can catch invented commands, but it can't learn who owns a
+     service.
+   - Tools are the step change.
+6. **The eval needed debugging as much as the bot did.** Three examples:
+   - **A false positive.** "Standing access" was meant to be forbidden, but
+     it also matched correct answers saying standing access is *not*
+     granted. I caught it by reading the failing answers.
+   - **A coverage gap.** Plan-and-execute's early 100% exposed that no
+     question needed an adaptive tool chain. I added the `dependent` tag.
+   - **Leniency.** RAG passes some live-state questions without seeing live
+     state. For example, it suggests "maybe a runner backlog" for stuck CI,
+     or repeats the generic ImagePullBackOff runbook for a failed run. Those
+     answers contain the accepted phrases, so they pass. The fix is to
+     require evidence-specific facts that can't be guessed, such as the
+     incident id `INC-512` or the run id.
+7. **Long-context slightly beat RAG on the same docs.** 73% vs 67%, with the
+   difference being the single premise question, so it's within noise. It
+   cost 22% more per question uncached. With prompt caching on the stable
+   docs prefix, it would likely be the cheaper of the two at volume.
+8. **A modern model with no docs refuses rather than hallucinates.**
+   Closed-book produced zero invented doc ids and mostly said "I don't have
+   the docs". That's safe but useless: 16% correct at $0.064 per correct
+   answer, the worst value in the table.
 
 ---
 
@@ -256,12 +311,14 @@ well:
    leaked token, get a fast, fixed response or a page to a human.
 2. **Doc questions:** long-context with prompt caching while the docs fit in
    context, then RAG once they outgrow it.
-3. **Live-state questions:** plan-and-execute by default for predictable
-   cost. Fall back to ReAct when the plan's evidence is incomplete, such as
-   an unresolved placeholder or a "not found" result, or when the question is
-   tagged dependent.
-4. **Escalation triggers:** deterministic hedge checks plus confidence, tuned
-   on the eval set.
+3. **Live-state questions:** ReAct. It was the most accurate single
+   architecture and was 100% on dependent lookups. Use plan-and-execute only
+   for question types known to need fixed, guessable lookups, where its
+   predictable cost matters more than adaptivity.
+4. **Routing between them:** route on intent up front rather than
+   "try RAG, then escalate". The measured cascade escalated about 80% of the
+   time and lost to ReAct on cost and latency. If you do cascade, track the
+   escalation rate as a first-class metric and tune the trigger against it.
 
 **Production guardrails:**
 - `max_steps` on loops.
@@ -289,10 +346,13 @@ every conversation. Sample production questions back into the eval set.
   differences inside it aren't a ranking.
 - **Synthetic data.** Real docs are longer, messier and contradictory, which
   makes retrieval harder and helps long-context and agents more.
-- **String-matching grader.** It can produce false negatives when the right
-  idea is phrased differently (possibly ReAct's Q-08 miss) and false
-  positives (the Q-07 bug). Mitigation: read the failing answers, keep the
-  LLM judge as a second signal, and spot-check by hand.
+- **String-matching grader.** It produced one false positive (Q-07,
+  fixed), it may produce false negatives when the right idea is phrased
+  differently (Q-08 flipped between runs), and it was too lenient on some
+  live-state questions (finding 6). Mitigations:
+  - read the failing answers;
+  - make required facts evidence-specific, so a guess can't contain them;
+  - keep the LLM judge as a second signal, and spot-check by hand.
 - **One model, one effort level.** A cheaper model with tools might beat a
   bigger model without them. That's worth testing with `--model` and
   `--effort`.
@@ -304,17 +364,18 @@ every conversation. Sample production questions back into the eval set.
 ## 9. Likely interview questions
 
 **Q: Why not always use the agent, since it's the most accurate?**
-Cost, latency and predictability. On doc questions, RAG matched the agents
-at about half the cost and about 1s faster. Most traffic to a bot like this
-is doc questions, so you'd pay agent prices for RAG-level work. The cascade
-and layered designs exist to avoid that.
+Per question, ReAct cost 2.5× as much as RAG ($0.028 vs $0.011) and was
+about 1.4s slower, yet on doc questions both scored 100%. If most real
+traffic is doc questions, you'd pay agent prices for RAG-level work. So route
+by intent: RAG or long-context for docs, ReAct for live state.
 
 **Q: When does ReAct beat plan-and-execute?**
-When a tool's input depends on another tool's output and you can't guess
-it upfront. One example: service → owning team → that team's quota. Another:
-service → latest run id → that run's logs. Plan-and-execute plans blind;
-ReAct can chase what it finds. I added the `dependent` question type to
-measure exactly this.
+When a tool's input depends on another tool's output. I measured this
+directly: on those questions, ReAct scored 100% and plan-and-execute 50%.
+Take "Is notif-service close to its CPU quota?". The quota tool needs a team
+name, and only the service lookup reveals it's `growth`. Plan-and-execute
+plans before seeing any results, so it can't fill that in. It still wins on
+cost per question when lookups are predictable.
 
 **Q: How do you evaluate free-text answers?**
 Required facts with accepted phrasings, forbidden claims, citation recall
@@ -328,11 +389,24 @@ and instruct the model to say "I don't know" with low confidence. The
 closed-book run showed the model mostly refuses rather than invents, so the
 bigger risk is *incomplete* answers.
 
-**Q: Your cascade only escalated 1 of 11 questions. Why?**
-RAG's confidence wasn't calibrated. It reported high confidence on answers
-containing an unresolved `<team>` placeholder. I added deterministic hedge
-detection on the answer text as a second trigger, and kept the
-confidence-only variant in the eval so the difference is measured.
+**Q: Your cascade was the most accurate. Why not ship it?**
+It escalated about 80% of questions, so it paid for RAG and ReAct almost
+every time. It cost $0.034/question with a 9.3s median, against $0.028 and
+5.4s for ReAct alone, for a gain within run-to-run noise (96% vs 93%).
+
+The first version had the opposite problem: confidence-only escalation
+triggered too rarely, because RAG reported high confidence on answers
+containing an unresolved `<team>` placeholder. Both failures say the same
+thing: the escalation trigger is a classifier. You measure its precision and
+recall and tune it, or you route on intent instead.
+
+**Q: How do you know your grader is right?**
+I don't assume it is. I read the failing answers, which found a false
+positive. I added questions when the scores didn't separate architectures I
+expected to differ. And I can show where it's still too lenient: RAG gets
+credit for guessing "runner backlog" on a stuck-CI question it can't
+actually see. The fix is evidence-specific required facts, such as the
+incident id, plus an LLM judge and manual spot checks.
 
 **Q: How would this scale to 10,000 docs?**
 Long-context stops fitting, so move to retrieval: embeddings, hybrid search
