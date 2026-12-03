@@ -59,6 +59,8 @@ def main() -> None:
     parser.add_argument("--judge", action="store_true", help="also score answers with an LLM judge")
     parser.add_argument("--judge-model", default="claude-opus-5-5")
     parser.add_argument("--only", nargs="*", help="architecture names to run")
+    parser.add_argument("--show-answers", action="store_true",
+                        help="print the full answer text for every missed question")
     args = parser.parse_args()
 
     backend = AnthropicBackend(model=args.model, effort=args.effort)
@@ -84,6 +86,15 @@ def main() -> None:
             print(f"\n[{row.name}] escalated {row.escalations}/{row.n} questions to the fallback")
         for err in row.errors:
             print(f"  [{row.name}] failure: {err}")
+
+    if args.show_answers:
+        print("\n## Answers that missed\n")
+        for row in rows:
+            for g in row.grades:
+                if not g.failed and not g.correct:
+                    print(f"### {row.name} / {g.question_id}")
+                    print(f"missing: {g.missing_facts}  forbidden: {g.forbidden_hits}")
+                    print(g.answer + "\n")
 
 
 if __name__ == "__main__":

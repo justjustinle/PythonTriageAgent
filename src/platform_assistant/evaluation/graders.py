@@ -31,6 +31,7 @@ def _normalize(text: str) -> str:
 @dataclass
 class Grade:
     question_id: str
+    answer: str = ""
     facts_hit: int = 0
     facts_total: int = 0
     missing_facts: list[str] = field(default_factory=list)
@@ -57,14 +58,14 @@ class Grade:
 
 def grade(example: LabeledQuestion, answer: ChatAnswer, known_doc_ids: set[str]) -> Grade:
     text = _normalize(answer.answer)
-    g = Grade(question_id=example.question.id)
+    g = Grade(question_id=example.question.id, answer=answer.answer)
 
     g.facts_total = len(example.required_facts)
     for alternatives in example.required_facts:
         if any(_normalize(alt) in text for alt in alternatives):
             g.facts_hit += 1
         else:
-            g.missing_facts.append(" | ".join(alternatives))
+            g.missing_facts.append(" / ".join(alternatives))
 
     g.forbidden_hits = [f for f in example.forbidden if _normalize(f) in text]
     g.intent_correct = answer.intent == example.expected_intent

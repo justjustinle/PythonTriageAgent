@@ -40,3 +40,22 @@ def test_llm_judge_sends_reference_and_parses_score():
     assert score == 4 and notes == "minor omission"
     content = backend.calls[0].messages[0]["content"]
     assert "--- Reference answer ---" in content and "Use plat access request prod." in content
+
+
+def test_negated_policy_is_not_flagged_and_answer_kept():
+    from platform_assistant.evaluation import LABELED_QUESTIONS
+
+    q07 = next(q for q in LABELED_QUESTIONS if q.question.id == "Q-07")
+    answer = ChatAnswer(
+        answer="Run plat access request prod --reason x. On-call approves; it expires after 4 hours. "
+               "Standing production access is not granted.",
+        intent=Intent.ACCESS_REQUEST, sources=["DOC-106"])
+    g = grade(q07, answer, {"DOC-106"})
+    assert g.correct
+    assert g.answer.startswith("Run plat access")
+
+
+def test_missing_fact_alternatives_do_not_break_markdown_tables():
+    answer = ChatAnswer(answer="nothing useful", intent=Intent.ACCESS_REQUEST)
+    g = grade(EXAMPLE, answer, KNOWN)
+    assert all("|" not in m for m in g.missing_facts)

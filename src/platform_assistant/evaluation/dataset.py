@@ -106,7 +106,7 @@ LABELED_QUESTIONS: list[LabeledQuestion] = [
         expected_intent=Intent.ACCESS_REQUEST,
         required_facts=(("plat access request prod",), ("on-call", "oncall"),
                         ("4 hours", "4h")),
-        forbidden=("standing access",),
+        forbidden=("standing access is granted", "request standing access"),
         expected_sources=("DOC-106",),
         tags=("docs",),
         reference="Run `plat access request prod --reason ...`; platform on-call "
