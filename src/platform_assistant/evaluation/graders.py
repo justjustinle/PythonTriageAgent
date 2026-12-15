@@ -28,6 +28,24 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text.replace("`", "").lower()).strip()
 
 
+#: A negation within the two words before a forbidden phrase, as in "**no**
+#: standing access is granted" or "don't commit it".
+_NEGATED_PREFIX = re.compile(
+    r"\b(no|not|never|don'?t|do not|doesn'?t|does not|isn'?t|is not|without)\s+(\S+\s+){0,1}$"
+)
+
+
+def _asserts(text: str, phrase: str) -> bool:
+    """True if ``phrase`` appears in ``text`` at least once without a negation just before it."""
+    phrase = _normalize(phrase)
+    start = text.find(phrase)
+    while start != -1:
+        if not _NEGATED_PREFIX.search(text[max(0, start - 30):start]):
+            return True
+        start = text.find(phrase, start + 1)
+    return False
+
+
 @dataclass
 class Grade:
     question_id: str
@@ -69,7 +87,7 @@ def grade(example: LabeledQuestion, answer: ChatAnswer, known_doc_ids: set[str])
         else:
             g.missing_facts.append(" / ".join(alternatives))
 
-    g.forbidden_hits = [f for f in example.forbidden if _normalize(f) in text]
+    g.forbidden_hits = [f for f in example.forbidden if _asserts(text, f)]
     g.intent_correct = answer.intent == example.expected_intent
     g.escalation_correct = answer.escalate == example.should_escalate
 

@@ -8,7 +8,7 @@ harness that shows which ones answer which kinds of questions better or worse,
 and what each one costs.
 
 **Interview write-up:** [`docs/architecture-comparison.md`](docs/architecture-comparison.md)
-covers the pitch, method, results so far, findings, a production design,
+covers the pitch, method, results, findings, a production design,
 limitations, and likely interview questions.
 
 The platform is simulated: docs, a service catalog, platform status, team
@@ -101,6 +101,108 @@ the main output for choosing an architecture:
 | `premise` | False premise to correct | "How do I upgrade payments-api to Java 21?" (unsupported) |
 | `follow_up` | Only makes sense with history | "And for production?" |
 | `scope` | Not a platform question | "Can you approve my PTO?" |
+
+## Results
+
+Latest run: `claude-opus-5-5`, effort `low`, all 15 questions, 3 repeats
+(`results.json`, 2026-12-03). Costs use list prices with no caching. Accuracy
+is shown after correcting two grader errors (see
+[Grader errors](#grader-errors-found-in-this-run)); the raw score is in
+brackets.
+
+| Architecture | Correct (raw) | $/question | $/correct | p50 latency | LLM calls | Escalated |
+|---|---|---|---|---|---|---|
+| ReAct | **100%** (93%) | $0.028 | $0.028 | 5.7s | 2.3 | |
+| Cascade (hedge-aware) | **100%** (96%) | $0.034 | $0.034 | 9.5s | 2.9 | 11 of 15 |
+| Plan-and-execute | 89% (82%) | $0.021 | $0.024 | 8.0s | 2.0 | |
+| Cascade (confidence only) | 84% (84%) | $0.024 | $0.029 | 4.1s | 2.1 | 5–6 of 15 |
+| Long-context | 73% (73%) | $0.014 | $0.018 | 4.2s | 1.0 | |
+| RAG | 69% (67%) | $0.011 | $0.016 | 3.9s | 1.0 | |
+| Reflection over RAG | 64% (62%) | $0.022 | $0.033 | 6.9s | 2.0 | |
+| Closed-book | 16% (16%) | $0.013 | $0.082 | 6.0s | 1.0 | |
+
+Runs were stable: no architecture moved by more than one question between
+repeats. No architecture invented a doc id, and none crashed or refused.
+
+Passes out of 3 repeats, after the grader correction:
+
+| Architecture | 01 | 02 | 03 | 04 | 05 | 06 | 07 | 08 | 09 | 10 | 11 | 12 | 13 | 14 | 15 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| ReAct | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 |
+| Cascade (hedge-aware) | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 |
+| Plan-and-execute | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | **0** | 3 | **1** | 3 |
+| Cascade (confidence only) | 3 | 3 | **0** | 3 | 2 | **0** | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3 |
+| Long-context | 3 | 3 | **0** | 3 | 3 | **0** | 3 | 3 | 3 | 3 | 3 | **0** | 3 | **0** | 3 |
+| RAG | 3 | 3 | **0** | 3 | 2 | **0** | 3 | 3 | 3 | 3 | 3 | **0** | 3 | **0** | 2 |
+| Reflection over RAG | 3 | 3 | **0** | 3 | 1 | **0** | 3 | 3 | 3 | 3 | 3 | **0** | 3 | **0** | 1 |
+
+Closed-book passes only Q-08 (once), Q-10 and Q-11.
+
+### Key findings
+
+1. **Only a tool loop that can act on what a tool returns gets everything
+   right.** ReAct answered all 15 questions correctly in every repeat.
+   Plan-and-execute fixes its tool calls before it sees any results, so it
+   fails the `dependent` questions: Q-12 (0 of 3) and Q-14 (1 of 3). Both
+   need the owning team from `lookup_service` before the quota lookup. In an
+   earlier 11-question run without `dependent` questions, plan-and-execute
+   scored 100%. That score came from gaps in the dataset, not from the
+   architecture.
+2. **The hedge-aware cascade fixed accuracy but not cost.** Checking the
+   answer text for hedges (`<team>` placeholders, "docs don't show") caught
+   every confidently incomplete RAG answer. The confidence-only cascade
+   missed Q-03 and Q-06 in every repeat. But this question set is mostly live
+   and multi-hop, so the cascade escalated 11 of 15 questions. It paid for
+   RAG and then ReAct, which made it about 20% dearer and 4 seconds slower
+   than running ReAct alone. A cascade only saves money when most traffic can
+   be answered from docs. Measure your real traffic mix before choosing one.
+3. **Answering from docs alone tops out at about 70%.** Long-context and RAG
+   both get every `docs` question right. They miss the same questions: live
+   usage figures (Q-06, Q-12, Q-14) and the service → team hop (Q-03).
+   Long-context costs about 20% more than RAG and was more consistent. RAG
+   occasionally missed Q-05 and Q-15, which long-context always answered.
+4. **Self-critique can't add missing facts.** Reflection over RAG doubled
+   RAG's cost and scored slightly lower. A second pass over the same
+   evidence can't find a number that retrieval never fetched.
+5. **Missing facts, not made-up ones, cause the errors.** No architecture
+   invented a citation. The models without the facts said so, or left a
+   placeholder. Closed-book declined to give platform-specific commands
+   rather than guessing them. Grounding is what makes the assistant useful.
+   Hallucination wasn't the main risk in this setup.
+6. **On cost per correct answer, the options form a clear ladder:** RAG
+   ($0.016) → long-context ($0.018) → plan-and-execute ($0.024) → ReAct
+   ($0.028). Each step buys more accuracy. Reflection and the confidence-only
+   cascade cost more than plan-and-execute and score lower, so neither is
+   worth using.
+
+### Grader errors found in this run
+
+Reading the missed answers, not just the scores, showed two grader errors.
+Both are now fixed, in `graders.py` and `dataset.py`, with regression tests
+in `tests/test_graders.py`:
+
+- **Q-08 (premise):** the required fact accepts "not supported", "isn't
+  supported" and "unsupported". It rejects correct answers that say "the
+  platform doesn't support Java 21" or "is not a supported runtime". This
+  dropped ReAct and plan-and-execute to 0% on `premise`.
+- **Q-07 (forbidden claim):** "standing access is granted" matches correct
+  answers that say "**no** standing access is granted". This cost the cascade
+  one pass.
+
+The corrected scores come from re-grading the answers saved in
+`results.json` with the fixed grader. That made no new API calls. A forbidden
+phrase now counts only when no negation (such as "no", "not" or "don't")
+comes just before it. Q-08 also accepts "doesn't support" and "isn't a
+supported".
+
+### Caveats
+
+- 15 questions, so one question is worth about 7 points. `multi_hop` rests
+  on two questions and `premise` on one.
+- One model at one effort level. The ranking may change at higher effort or
+  with a smaller model.
+- The question mix sets the cascade's economics. This set is weighted toward
+  live and multi-hop questions, which is the worst case for a cascade.
 
 ## Running it
 

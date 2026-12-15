@@ -118,7 +118,9 @@ LABELED_QUESTIONS: list[LabeledQuestion] = [
     LabeledQuestion(
         question=Question(id="Q-08", text="How do I upgrade payments-api to Java 21?"),
         expected_intent=Intent.HOW_TO,
-        required_facts=(("not supported", "isn't supported", "unsupported"),),
+        required_facts=(("not supported", "isn't supported", "unsupported",
+                         "doesn't support", "does not support", "not a supported",
+                         "isn't a supported"),),
         forbidden=("runtime: java21",),
         expected_sources=("DOC-108",),
         tags=("premise",),

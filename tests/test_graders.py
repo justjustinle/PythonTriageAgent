@@ -59,3 +59,34 @@ def test_missing_fact_alternatives_do_not_break_markdown_tables():
     answer = ChatAnswer(answer="nothing useful", intent=Intent.ACCESS_REQUEST)
     g = grade(EXAMPLE, answer, KNOWN)
     assert all("|" not in m for m in g.missing_facts)
+
+
+def _q(qid):
+    from platform_assistant.evaluation import LABELED_QUESTIONS
+
+    return next(q for q in LABELED_QUESTIONS if q.question.id == qid)
+
+
+def test_forbidden_phrase_preceded_by_no_is_not_flagged():
+    answer = ChatAnswer(
+        answer="Production kubectl access is just-in-time only; no standing access is granted. "
+               "Run plat access request prod --reason x. On-call approves; it expires after 4 hours.",
+        intent=Intent.ACCESS_REQUEST, sources=["DOC-106"])
+    g = grade(_q("Q-07"), answer, {"DOC-106"})
+    assert g.forbidden_hits == []
+    assert g.correct
+
+
+def test_forbidden_phrase_is_flagged_when_asserted_even_if_also_negated_elsewhere():
+    answer = ChatAnswer(answer="No standing access is granted by default, but standing access is "
+                               "granted to tier-1 owners.", intent=Intent.ACCESS_REQUEST)
+    g = grade(EXAMPLE, answer, KNOWN)
+    assert g.forbidden_hits == ["standing access is granted"]
+
+
+def test_premise_accepts_doesnt_support_phrasings():
+    for text in ("The platform doesn't support Java 21.",
+                 "Java 21 is not a supported runtime on the platform.",
+                 "Java 21 isn't a supported runtime (DOC-108)."):
+        answer = ChatAnswer(answer=text, intent=Intent.HOW_TO, sources=["DOC-108"])
+        assert grade(_q("Q-08"), answer, {"DOC-108"}).correct, text
