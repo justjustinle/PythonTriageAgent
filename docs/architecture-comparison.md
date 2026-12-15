@@ -295,6 +295,13 @@ plan-and-execute's weakness.
    - **A dataset gap.** Plan-and-execute's 100% on the first 11 questions
      showed that none of them needed an adaptive tool chain. Adding
      `dependent` questions exposed the gap.
+   - **Leniency.** RAG passes some live-state questions without seeing live
+     state. It guesses "maybe a runner backlog" for stuck CI, or repeats the
+     generic ImagePullBackOff runbook for a failed run. Those answers contain
+     an accepted phrase, so they pass. RAG's live-state scores are therefore
+     slightly flattering. The fix is to require facts that can't be guessed,
+     such as the incident id `INC-512` or the run id. That fix isn't made
+     yet.
 
 ---
 
@@ -351,8 +358,13 @@ every conversation. Sample production questions back into the eval set.
 - **String-matching grader.** It produces false negatives when the right
   idea is phrased differently (Q-08: "doesn't support Java 21") and false
   positives on negations (Q-07: "**no** standing access is granted"). Both
-  happened in this run. Mitigation: read the failing answers, keep the LLM
-  judge as a second signal, and spot-check by hand.
+  happened in this run and are now fixed. It is also too lenient on some
+  live-state questions, where a guess can contain an accepted phrase
+  (finding 7). Mitigations:
+  - read the failing answers;
+  - make required facts specific to the evidence, so a guess can't contain
+    them;
+  - keep the LLM judge as a second signal, and spot-check by hand.
 - **One model, one effort level.** A cheaper model with tools might beat a
   bigger model without them. That's worth testing with `--model` and
   `--effort`.
